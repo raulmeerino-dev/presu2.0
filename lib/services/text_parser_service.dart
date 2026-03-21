@@ -103,12 +103,11 @@ class TextParserService {
   }) async {
     _lastAiError = null;
 
-    final local = parseTranscription(
-      transcribedText: transcribedText,
-      availableTreatments: availableTreatments,
-    );
-
     if (!isAiEnhancerEnabled) {
+      final local = parseTranscription(
+        transcribedText: transcribedText,
+        availableTreatments: availableTreatments,
+      );
       _lastParseSource = ParseSource.localOnly;
       _lastAiError = aiAvailabilityMessage;
       return local;
@@ -120,23 +119,24 @@ class TextParserService {
         availableTreatments: availableTreatments,
       );
 
-      if (ai.isEmpty) {
-        _lastParseSource = ParseSource.localFallback;
-        _lastAiError ??= 'La IA no devolvió resultados útiles.';
-        return local;
-      }
-      if (local.isEmpty) {
+      if (ai.isNotEmpty) {
         _lastParseSource = ParseSource.aiOnly;
         return ai;
       }
 
-      final merged = _mergePreferAi(local: local, ai: ai);
-      _lastParseSource = merged.length == ai.length ? ParseSource.aiOnly : ParseSource.hybrid;
-      return merged;
+      _lastParseSource = ParseSource.localFallback;
+      _lastAiError ??= 'La IA no devolvió resultados útiles.';
+      return parseTranscription(
+        transcribedText: transcribedText,
+        availableTreatments: availableTreatments,
+      );
     } catch (e) {
       _lastParseSource = ParseSource.localFallback;
       _lastAiError = e.toString();
-      return local;
+      return parseTranscription(
+        transcribedText: transcribedText,
+        availableTreatments: availableTreatments,
+      );
     }
   }
 
@@ -146,6 +146,14 @@ class TextParserService {
   }) {
     final normalizedText = _normalize(transcribedText);
     if (normalizedText.isEmpty) return [];
+
+    final structured = _parseStructuredPairs(
+      transcribedText: transcribedText,
+      availableTreatments: availableTreatments,
+    );
+    if (structured.isNotEmpty) {
+      return _mergeByTreatment(structured);
+    }
 
     final matches = <ParsedTreatment>[];
     final segments = _splitSegments(normalizedText);
@@ -158,24 +166,42 @@ class TextParserService {
 
       for (var i = 0; i < treatmentMentions.length; i++) {
         final mention = treatmentMentions[i];
+        final prevEnd = i > 0 ? treatmentMentions[i - 1].end : 0;
         final nextStart = i < treatmentMentions.length - 1 ? treatmentMentions[i + 1].start : segment.length;
+        final quantityScope = segment.substring(prevEnd, nextStart).trim();
 
-        final localToothCodes = toothMentions
-            .where((tooth) => tooth.position >= mention.start && tooth.position < nextStart)
+        final teethAfterMention = toothMentions
+            .where((tooth) => tooth.position >= mention.end && tooth.position < nextStart)
             .map((tooth) => tooth.code)
             .toSet()
             .toList();
 
+        final teethBeforeMention = toothMentions
+            .where((tooth) => tooth.position >= prevEnd && tooth.position < mention.start)
+            .map((tooth) => tooth.code)
+            .toSet()
+            .toList();
+
+        final localToothCodes = teethAfterMention.isNotEmpty
+            ? teethAfterMention
+            : teethBeforeMention;
+
+        final quantity = _detectQuantity(quantityScope, [mention.alias]) ?? 1;
+
         if (localToothCodes.isEmpty) {
-          final nearest = _nearestToothCode(toothMentions, mention.start);
-          if (nearest != null) {
-            localToothCodes.add(nearest);
+          if (treatmentMentions.length == 1 && toothMentions.isNotEmpty) {
+            for (final toothCode in toothMentions.map((t) => t.code).toSet()) {
+              matches.add(
+                ParsedTreatment(
+                  treatment: mention.treatment,
+                  quantity: quantity,
+                  note: 'Pieza $toothCode',
+                ),
+              );
+            }
+            continue;
           }
-        }
 
-        final quantity = _detectQuantity(segment, [mention.alias]) ?? 1;
-
-        if (localToothCodes.isEmpty) {
           matches.add(
             ParsedTreatment(
               treatment: mention.treatment,
@@ -199,6 +225,103 @@ class TextParserService {
     }
 
     return _mergeByTreatment(matches);
+  }
+
+  List<ParsedTreatment> _parseStructuredPairs({
+    required String transcribedText,
+    required List<Treatment> availableTreatments,
+  }) {
+    final pairPattern = RegExp(
+      r'\b(tratamiento|pieza|cantidad)\s*:\s*([^,;\n]+)',
+      caseSensitive: false,
+    );
+
+    final matches = pairPattern.allMatches(transcribedText).toList();
+    if (matches.isEmpty) return const [];
+
+    String? treatmentRaw;
+    int? quantityRaw;
+    final teeth = <String>[];
+    final parsed = <ParsedTreatment>[];
+
+    void flushCurrent() {
+      if (treatmentRaw == null || treatmentRaw!.trim().isEmpty) {
+        treatmentRaw = null;
+        quantityRaw = null;
+        teeth.clear();
+        return;
+      }
+
+      final treatment = _resolveTreatmentByName(treatmentRaw!, availableTreatments);
+      if (treatment == null) {
+        treatmentRaw = null;
+        quantityRaw = null;
+        teeth.clear();
+        return;
+      }
+
+      final sanitizedQuantity = _sanitizeQuantity(quantityRaw, teeth: teeth);
+      final uniqueTeeth = teeth.toSet().toList();
+      if (uniqueTeeth.isEmpty) {
+        parsed.add(
+          ParsedTreatment(
+            treatment: treatment,
+            quantity: sanitizedQuantity,
+          ),
+        );
+      } else {
+        for (final tooth in uniqueTeeth) {
+          parsed.add(
+            ParsedTreatment(
+              treatment: treatment,
+              quantity: sanitizedQuantity,
+              note: 'Pieza $tooth',
+            ),
+          );
+        }
+      }
+
+      treatmentRaw = null;
+      quantityRaw = null;
+      teeth.clear();
+    }
+
+    for (final match in matches) {
+      final key = _normalize(match.group(1) ?? '');
+      final value = (match.group(2) ?? '').trim();
+      if (value.isEmpty) continue;
+
+      if (key == 'tratamiento') {
+        if (treatmentRaw != null) {
+          flushCurrent();
+        }
+        treatmentRaw = value;
+        continue;
+      }
+
+      if (key == 'cantidad') {
+        final digits = RegExp(r'\d+').firstMatch(value)?.group(0);
+        if (digits != null) {
+          quantityRaw = int.tryParse(digits);
+        } else {
+          quantityRaw = _wordToNumber[_normalize(value)];
+        }
+        continue;
+      }
+
+      if (key == 'pieza') {
+        final normalizedValue = _normalize(value);
+        final codes = _extractToothMentions(normalizedValue).map((item) => item.code);
+        for (final code in codes) {
+          if (_validFdiToothCodes.contains(code)) {
+            teeth.add(code);
+          }
+        }
+      }
+    }
+
+    flushCurrent();
+    return parsed;
   }
 
   Future<List<ParsedTreatment>> _parseWithAi({
@@ -240,7 +363,7 @@ class TextParserService {
           headers: headers,
           body: jsonEncode(payload),
         )
-        .timeout(const Duration(seconds: 8));
+        .timeout(const Duration(seconds: 5));
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       _lastAiError = 'Error IA HTTP ${response.statusCode}';
@@ -264,11 +387,12 @@ class TextParserService {
       final quantity = quantityRaw is num ? quantityRaw.toInt() : int.tryParse(quantityRaw?.toString() ?? '') ?? 1;
 
       final teeth = _extractTeethFromAiItem(raw);
+      final sanitizedQuantity = _sanitizeQuantity(quantity, teeth: teeth);
       if (teeth.isEmpty) {
         parsed.add(
           ParsedTreatment(
             treatment: treatment,
-            quantity: quantity <= 0 ? 1 : quantity,
+            quantity: sanitizedQuantity,
           ),
         );
         continue;
@@ -278,7 +402,7 @@ class TextParserService {
         parsed.add(
           ParsedTreatment(
             treatment: treatment,
-            quantity: quantity <= 0 ? 1 : quantity,
+            quantity: sanitizedQuantity,
             note: 'Pieza $tooth',
           ),
         );
@@ -286,29 +410,6 @@ class TextParserService {
     }
 
     return _mergeByTreatment(parsed);
-  }
-
-  List<ParsedTreatment> _mergePreferAi({
-    required List<ParsedTreatment> local,
-    required List<ParsedTreatment> ai,
-  }) {
-    final aiMap = <String, ParsedTreatment>{
-      for (final item in ai) _treatmentKey(item): item,
-    };
-
-    final merged = <ParsedTreatment>[...aiMap.values];
-    for (final item in local) {
-      final key = _treatmentKey(item);
-      if (!aiMap.containsKey(key)) {
-        merged.add(item);
-      }
-    }
-
-    return _mergeByTreatment(merged);
-  }
-
-  String _treatmentKey(ParsedTreatment item) {
-    return '${item.treatment.id ?? -1}|${item.note ?? ''}';
   }
 
   List<Map<String, dynamic>> _extractAiItems(dynamic decodedBody) {
@@ -456,7 +557,11 @@ class TextParserService {
 
       final withDigit = RegExp('(\\d+)\\s+$escapedAlias');
       final digitMatch = withDigit.firstMatch(text);
-      if (digitMatch != null) return int.tryParse(digitMatch.group(1)!);
+      if (digitMatch != null) {
+        final parsed = int.tryParse(digitMatch.group(1)!);
+        final safe = _sanitizeQuantity(parsed, teeth: const []);
+        if (safe != 1 || parsed == 1) return safe;
+      }
 
       final withWord = RegExp('([a-záéíóúñ]+)\\s+$escapedAlias');
       final wordMatch = withWord.firstMatch(text);
@@ -467,10 +572,29 @@ class TextParserService {
 
       final afterAliasDigit = RegExp('$escapedAlias\\s+(\\d+)');
       final afterDigitMatch = afterAliasDigit.firstMatch(text);
-      if (afterDigitMatch != null) return int.tryParse(afterDigitMatch.group(1)!);
+      if (afterDigitMatch != null) {
+        final parsed = int.tryParse(afterDigitMatch.group(1)!);
+        final safe = _sanitizeQuantity(parsed, teeth: const []);
+        if (safe != 1 || parsed == 1) return safe;
+      }
     }
 
     return null;
+  }
+
+  int _sanitizeQuantity(int? raw, {required List<String> teeth}) {
+    final parsed = raw ?? 1;
+    if (parsed <= 0) return 1;
+
+    if (_validFdiToothCodes.contains(parsed.toString())) {
+      return 1;
+    }
+
+    if (teeth.isNotEmpty && parsed > 8) {
+      return 1;
+    }
+
+    return parsed;
   }
 
   List<_ToothMention> _extractToothMentions(String text) {
@@ -513,23 +637,6 @@ class TextParserService {
     }
 
     return deduped;
-  }
-
-  String? _nearestToothCode(List<_ToothMention> toothMentions, int position) {
-    if (toothMentions.isEmpty) return null;
-
-    _ToothMention? best;
-    var bestDistance = 1 << 30;
-
-    for (final tooth in toothMentions) {
-      final distance = (tooth.position - position).abs();
-      if (distance < bestDistance) {
-        best = tooth;
-        bestDistance = distance;
-      }
-    }
-
-    return best?.code;
   }
 
   List<ParsedTreatment> _mergeByTreatment(List<ParsedTreatment> parsed) {

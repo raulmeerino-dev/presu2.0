@@ -34,7 +34,7 @@ class OdontoPresupuestoApp extends StatelessWidget {
 
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Odonto Presupuesto Voz',
+      title: 'PresDent',
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: colorScheme,
@@ -88,9 +88,30 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
   static const _clinicLogoAssetCandidates = [
-    'assets/images/clinic_logo.png',
     'assets/images/LOGO PERFIL WHATSAPP 3.png',
+    'assets/images/app_icon.png',
   ];
+
+  Widget _buildClinicLogo() {
+    return Container(
+      width: 34,
+      height: 34,
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Image.asset(
+        _clinicLogoAssetCandidates.first,
+        fit: BoxFit.contain,
+        errorBuilder: (_, error, stackTrace) => Image.asset(
+          _clinicLogoAssetCandidates.last,
+          fit: BoxFit.contain,
+          errorBuilder: (_, fallbackError, fallbackStackTrace) => const Icon(Icons.local_hospital, size: 18),
+        ),
+      ),
+    );
+  }
 
   void _openNewEstimate() async {
     await Navigator.of(context).push(
@@ -103,6 +124,32 @@ class _MainShellState extends State<MainShell> {
     setState(() {});
   }
 
+  Future<void> _goBackToSessionFlow() async {
+    await Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => SessionFlowScreen(
+          onSessionReady: (selection) {
+            return MainShell(
+              doctorName: selection.doctor.name,
+              selectedPatientId: selection.patient.id,
+              selectedPatientName: selection.patient.name,
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _handleBackPressed() async {
+    if (_currentIndex != 0) {
+      setState(() => _currentIndex = 0);
+      return false;
+    }
+
+    await _goBackToSessionFlow();
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
     final screens = [
@@ -111,64 +158,69 @@ class _MainShellState extends State<MainShell> {
       const SettingsScreen(),
     ];
 
-    return Scaffold(
-      body: screens[_currentIndex],
-      floatingActionButton: _currentIndex == 2
-          ? null
-          : FloatingActionButton.extended(
-              onPressed: _openNewEstimate,
-              icon: const Icon(Icons.add),
-              label: const Text('Nuevo presupuesto'),
-            ),
-      appBar: AppBar(
-        title: Row(
-          children: [
-            CircleAvatar(
-              radius: 15,
-              backgroundColor: Colors.white,
-              child: ClipOval(
-                child: Image.asset(
-                  _clinicLogoAssetCandidates.first,
-                  width: 26,
-                  height: 26,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, error, stackTrace) => Image.asset(
-                    _clinicLogoAssetCandidates.last,
-                    width: 26,
-                    height: 26,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, fallbackError, fallbackStackTrace) => const Icon(Icons.local_hospital, size: 18),
-                  ),
+    return PopScope<void>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        _handleBackPressed();
+      },
+      child: Scaffold(
+        body: screens[_currentIndex],
+        floatingActionButton: _currentIndex == 2
+            ? null
+            : FloatingActionButton.extended(
+                onPressed: _openNewEstimate,
+                icon: const Icon(Icons.add),
+                label: const Text('Nuevo presupuesto'),
+              ),
+        appBar: AppBar(
+          title: Row(
+            children: [
+              _buildClinicLogo(),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Doctor: ${widget.doctorName}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      'Paciente: ${widget.selectedPatientName}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ),
               ),
+            ],
+          ),
+        ),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _currentIndex,
+          onDestinationSelected: (index) => setState(() => _currentIndex = index),
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.dashboard_outlined),
+              selectedIcon: Icon(Icons.dashboard),
+              label: 'Inicio',
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text('Dr. ${widget.doctorName} · ${widget.selectedPatientName}'),
+            NavigationDestination(
+              icon: Icon(Icons.history_outlined),
+              selectedIcon: Icon(Icons.history),
+              label: 'Historial',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.settings_outlined),
+              selectedIcon: Icon(Icons.settings),
+              label: 'Ajustes',
             ),
           ],
         ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _currentIndex,
-        onDestinationSelected: (index) => setState(() => _currentIndex = index),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard),
-            label: 'Inicio',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.history_outlined),
-            selectedIcon: Icon(Icons.history),
-            label: 'Historial',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: 'Ajustes',
-          ),
-        ],
       ),
     );
   }

@@ -17,7 +17,6 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen> {
   final _db = DatabaseHelper.instance;
   final _patientFilterController = TextEditingController();
-  final _doctorFilterController = TextEditingController();
 
   bool _loading = true;
   List<EstimateSummary> _items = [];
@@ -33,7 +32,6 @@ class _HistoryScreenState extends State<HistoryScreen> {
   @override
   void dispose() {
     _patientFilterController.dispose();
-    _doctorFilterController.dispose();
     super.dispose();
   }
 
@@ -41,7 +39,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
     setState(() => _loading = true);
     final rows = await _db.getEstimates(
       patientFilter: _patientFilterController.text,
-      doctorFilter: _doctorFilterController.text,
+      doctorFilter: _patientFilterController.text,
       orderBy: _orderBy,
       descending: _descending,
     );
@@ -57,7 +55,6 @@ class _HistoryScreenState extends State<HistoryScreen> {
     final date = DateFormat('dd/MM/yyyy HH:mm');
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Historial completo')),
       body: Column(
         children: [
           Padding(
@@ -70,22 +67,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                       child: TextField(
                         controller: _patientFilterController,
                         decoration: InputDecoration(
-                          hintText: 'Filtrar por paciente',
-                          border: const OutlineInputBorder(),
-                          suffixIcon: IconButton(
-                            icon: const Icon(Icons.search),
-                            onPressed: _load,
-                          ),
-                        ),
-                        onSubmitted: (_) => _load(),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _doctorFilterController,
-                        decoration: InputDecoration(
-                          hintText: 'Filtrar por doctor',
+                          hintText: 'Buscar por paciente o doctor',
                           border: const OutlineInputBorder(),
                           suffixIcon: IconButton(
                             icon: const Icon(Icons.search),

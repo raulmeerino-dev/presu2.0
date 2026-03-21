@@ -222,7 +222,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Ajustes · Tratamientos')),
       body: Column(
         children: [
           Padding(
@@ -246,11 +245,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ],
                       ),
                     ),
-                    FilledButton.icon(
-                      onPressed: () => _openTreatmentDialog(),
-                      icon: const Icon(Icons.add),
-                      label: const Text('Nuevo'),
-                    ),
                   ],
                 ),
               ),
@@ -258,17 +252,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           Padding(
             padding: const EdgeInsets.all(12),
-            child: TextField(
-              controller: _searchController,
-              decoration: InputDecoration(
-                hintText: 'Buscar tratamiento',
-                border: const OutlineInputBorder(),
-                suffixIcon: IconButton(
-                  icon: const Icon(Icons.search),
-                  onPressed: _load,
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    decoration: InputDecoration(
+                      hintText: 'Buscar tratamiento',
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.search),
+                        onPressed: _load,
+                      ),
+                    ),
+                    onSubmitted: (_) => _load(),
+                  ),
                 ),
-              ),
-              onSubmitted: (_) => _load(),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: () => _openTreatmentDialog(),
+                  icon: const Icon(Icons.add),
+                  label: const Text('Añadir'),
+                ),
+              ],
             ),
           ),
           Expanded(
@@ -309,11 +315,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
           ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _openTreatmentDialog(),
-        label: const Text('Nuevo tratamiento'),
-        icon: const Icon(Icons.add),
       ),
     );
   }

@@ -3,7 +3,6 @@ import 'package:intl/intl.dart';
 
 import '../database/database_helper.dart';
 import '../models/estimate.dart';
-import 'create_estimate_screen.dart';
 import 'estimate_detail_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -43,9 +42,6 @@ class _HomeScreenState extends State<HomeScreen> {
     final date = DateFormat('dd/MM/yyyy HH:mm');
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Presupuestos recientes'),
-      ),
       body: Column(
         children: [
           Padding(
@@ -96,23 +92,6 @@ class _HomeScreenState extends State<HomeScreen> {
                             },
                           ),
                   ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: () async {
-                  await Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const CreateEstimateScreen()),
-                  );
-                  await _loadRecent();
-                  widget.onRefreshParent();
-                },
-                icon: const Icon(Icons.add),
-                label: const Text('Nuevo presupuesto'),
-              ),
-            ),
           ),
         ],
       ),

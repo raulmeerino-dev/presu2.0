@@ -24,6 +24,7 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
   final _db = DatabaseHelper.instance;
   final _newDoctorController = TextEditingController();
   final _newPatientController = TextEditingController();
+  final _patientSearchController = TextEditingController();
 
   List<Doctor> _doctors = [];
   List<Patient> _patients = [];
@@ -43,7 +44,24 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
   void dispose() {
     _newDoctorController.dispose();
     _newPatientController.dispose();
+    _patientSearchController.dispose();
     super.dispose();
+  }
+
+  List<Patient> get _filteredPatients {
+    final query = _patientSearchController.text.trim().toLowerCase();
+    if (query.isEmpty) return _patients;
+    return _patients.where((p) => p.name.toLowerCase().contains(query)).toList();
+  }
+
+  void _onPatientSearchChanged(String _) {
+    final visible = _filteredPatients;
+    final selectedStillVisible = visible.any((p) => p.id == _selectedPatientId);
+    setState(() {
+      if (!selectedStillVisible) {
+        _selectedPatientId = visible.isNotEmpty ? visible.first.id : null;
+      }
+    });
   }
 
   Future<void> _loadDoctors() async {
@@ -74,9 +92,12 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
         _loadError = null;
       });
       final patients = await _db.getPatients(doctorId: _selectedDoctorId);
+      final selectedStillExists = patients.any((p) => p.id == _selectedPatientId);
       setState(() {
         _patients = patients;
-        _selectedPatientId = patients.isNotEmpty ? patients.first.id : null;
+        _selectedPatientId = selectedStillExists
+            ? _selectedPatientId
+            : (patients.isNotEmpty ? patients.first.id : null);
         _loading = false;
       });
     } catch (e) {
@@ -113,6 +134,7 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
 
     final patients = await _db.getPatients(doctorId: _selectedDoctorId);
     setState(() {
+      _patientSearchController.clear();
       _patients = patients;
       _selectedPatientId = id;
     });
@@ -134,6 +156,8 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final filteredPatients = _filteredPatients;
+
     return Scaffold(
       appBar: AppBar(title: const Text('Inicio de sesión clínica')),
       body: _loading
@@ -214,9 +238,22 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
                           children: [
                             const Text('2) Paciente', style: TextStyle(fontWeight: FontWeight.bold)),
                             const SizedBox(height: 8),
+                            TextField(
+                              controller: _patientSearchController,
+                              onChanged: _onPatientSearchChanged,
+                              decoration: const InputDecoration(
+                                labelText: 'Buscar paciente',
+                                hintText: 'Escribe nombre o apellidos',
+                                prefixIcon: Icon(Icons.search),
+                                border: OutlineInputBorder(),
+                              ),
+                            ),
+                            const SizedBox(height: 8),
                             DropdownButtonFormField<int>(
-                              initialValue: _selectedPatientId,
-                              items: _patients
+                              initialValue: filteredPatients.any((p) => p.id == _selectedPatientId)
+                                  ? _selectedPatientId
+                                  : null,
+                              items: filteredPatients
                                   .map((p) => DropdownMenuItem<int>(value: p.id, child: Text(p.name)))
                                   .toList(),
                               onChanged: (value) => setState(() => _selectedPatientId = value),
@@ -225,6 +262,11 @@ class _SessionFlowScreenState extends State<SessionFlowScreen> {
                                 border: OutlineInputBorder(),
                               ),
                             ),
+                            if (filteredPatients.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 8),
+                                child: Text('No hay pacientes que coincidan con la búsqueda.'),
+                              ),
                             const SizedBox(height: 8),
                             Row(
                               children: [

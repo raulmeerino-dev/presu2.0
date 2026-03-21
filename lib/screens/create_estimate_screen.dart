@@ -34,8 +34,8 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
   final _speech = SpeechService.instance;
   final _parser = TextParserService.instance;
   static const _clinicLogoAssetCandidates = [
-    'assets/images/clinic_logo.png',
     'assets/images/LOGO PERFIL WHATSAPP 3.png',
+    'assets/images/app_icon.png',
   ];
 
   final _newPatientController = TextEditingController();
@@ -51,8 +51,9 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
 
   bool _isListening = false;
   bool _showTranscriptionPanel = false;
-  bool _processingTranscription = false;
   bool _saving = false;
+  String _dictationCommittedText = '';
+  String _dictationCurrentChunk = '';
   DateTime _selectedDate = DateTime.now();
 
   @override
@@ -217,8 +218,17 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
 
     await _speech.startListening(
       onResult: (text, isFinal) {
-        _transcriptionController.text = text;
-        _transcriptionController.selection = TextSelection.collapsed(offset: text.length);
+        final normalized = text.trim();
+        if (isFinal) {
+          if (normalized.isNotEmpty) {
+            _dictationCommittedText = _joinDictationText(_dictationCommittedText, normalized);
+          }
+          _dictationCurrentChunk = '';
+        } else {
+          _dictationCurrentChunk = normalized;
+        }
+
+        _syncTranscriptionControllerFromDictation();
         setState(() {});
       },
       onListeningStateChanged: (listening) {
@@ -239,43 +249,39 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
     await _speech.stopListening();
     setState(() => _isListening = false);
 
+    _flushPendingDictationChunk();
+
     final text = _transcriptionController.text.trim();
     if (text.isNotEmpty) {
-      await _applyParsedTreatmentsFromText(text);
+      await _previewParsedTreatments(text);
     }
   }
 
-  Future<void> _applyParsedTreatmentsFromText(String text) async {
-    if (_processingTranscription) return;
+  String _joinDictationText(String base, String addition) {
+    final left = base.trim();
+    final right = addition.trim();
+    if (left.isEmpty) return right;
+    if (right.isEmpty) return left;
+    return '$left $right';
+  }
 
-    setState(() => _processingTranscription = true);
-    try {
-      final parsed = await _parser.parseTranscriptionSmart(
-        transcribedText: text,
-        availableTreatments: _treatments,
-      );
+  void _syncTranscriptionControllerFromDictation() {
+    final composed = _joinDictationText(_dictationCommittedText, _dictationCurrentChunk);
+    if (_transcriptionController.text == composed) return;
+    _transcriptionController.text = composed;
+    _transcriptionController.selection = TextSelection.collapsed(offset: composed.length);
+  }
 
-      if (!mounted) return;
-      if (parsed.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('No se detectaron tratamientos en el texto. ${_buildParseStatusHint()}')),
-        );
-        return;
-      }
+  void _flushPendingDictationChunk() {
+    if (_dictationCurrentChunk.trim().isEmpty) return;
+    _dictationCommittedText = _joinDictationText(_dictationCommittedText, _dictationCurrentChunk);
+    _dictationCurrentChunk = '';
+    _syncTranscriptionControllerFromDictation();
+  }
 
-      _commitParsedTreatments(parsed);
-
-      final aiError = _parser.lastAiError;
-      if (aiError != null && aiError.isNotEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('${_buildParseStatusHint()} · $aiError')),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _processingTranscription = false);
-      }
-    }
+  void _resetDictationBuffersFromCurrentText() {
+    _dictationCommittedText = _transcriptionController.text.trim();
+    _dictationCurrentChunk = '';
   }
 
   Future<void> _previewParsedTreatments(String text) async {
@@ -309,7 +315,7 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                   ListTile(
                     leading: const Icon(Icons.fact_check_outlined),
                     title: const Text('Interpretación detectada'),
-                    subtitle: Text('$validCount líneas listas para aplicar'),
+                    subtitle: Text('$validCount líneas listas para aplicar · toca o usa editar'),
                     trailing: FilledButton.tonalIcon(
                       onPressed: () async {
                         final created = await _showParsedLineDialog();
@@ -364,6 +370,14 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                                         IconButton(
                                           onPressed: () => setSheetState(() => item.quantity += 1),
                                           icon: const Icon(Icons.add_circle_outline),
+                                        ),
+                                        IconButton(
+                                          onPressed: () async {
+                                            final edited = await _showParsedLineDialog(initial: item);
+                                            if (edited == null) return;
+                                            setSheetState(() => editable[index] = edited);
+                                          },
+                                          icon: const Icon(Icons.edit_outlined),
                                         ),
                                         IconButton(
                                           onPressed: () => setSheetState(() => editable.removeAt(index)),
@@ -538,6 +552,27 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
     return sourceText;
   }
 
+  Widget _buildClinicLogo({double size = 44}) {
+    return Container(
+      width: size,
+      height: size,
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Image.asset(
+        _clinicLogoAssetCandidates.first,
+        fit: BoxFit.contain,
+        errorBuilder: (_, error, stackTrace) => Image.asset(
+          _clinicLogoAssetCandidates.last,
+          fit: BoxFit.contain,
+          errorBuilder: (_, fallbackError, fallbackStackTrace) => const Icon(Icons.local_hospital),
+        ),
+      ),
+    );
+  }
+
   String? _extractToothCode(String? note) {
     if (note == null) return null;
     final match = RegExp(r'(\d{2})').firstMatch(note);
@@ -678,6 +713,10 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isListening && _dictationCurrentChunk.isNotEmpty) {
+      _flushPendingDictationChunk();
+    }
+
     final money = NumberFormat.currency(locale: 'es_ES', symbol: '€');
     final total = _lines.fold<double>(0, (sum, item) => sum + item.lineTotal);
     final suggested = _treatments.take(8).toList();
@@ -729,25 +768,7 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
               ),
               child: Row(
                 children: [
-                  CircleAvatar(
-                    radius: 22,
-                    backgroundColor: Colors.white,
-                    child: ClipOval(
-                      child: Image.asset(
-                        _clinicLogoAssetCandidates.first,
-                        width: 40,
-                        height: 40,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, error, stackTrace) => Image.asset(
-                          _clinicLogoAssetCandidates.last,
-                          width: 40,
-                          height: 40,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, fallbackError, fallbackStackTrace) => const Icon(Icons.local_hospital),
-                        ),
-                      ),
-                    ),
-                  ),
+                  _buildClinicLogo(size: 44),
                   const SizedBox(width: 10),
                   const Expanded(
                     child: Column(
@@ -849,9 +870,9 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: OutlinedButton.icon(
-                          onPressed: _isListening && !_processingTranscription ? _pauseListeningAndProcess : null,
+                          onPressed: _isListening ? _pauseListeningAndProcess : null,
                           icon: const Icon(Icons.pause_circle_outline),
-                          label: Text(_processingTranscription ? 'Procesando...' : 'Pausar y aplicar'),
+                          label: const Text('Pausar y previsualizar'),
                         ),
                       ),
                     ],
@@ -870,7 +891,12 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                       controller: _transcriptionController,
                       minLines: 3,
                       maxLines: 5,
-                      onChanged: (_) => setState(() {}),
+                      onChanged: (_) {
+                        if (!_isListening) {
+                          _resetDictationBuffersFromCurrentText();
+                        }
+                        setState(() {});
+                      },
                       decoration: const InputDecoration(
                         labelText: 'Texto transcrito (editable)',
                         border: OutlineInputBorder(),
@@ -878,7 +904,7 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                     ),
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
-                      onPressed: _processingTranscription || _transcriptionController.text.trim().isEmpty
+                      onPressed: _transcriptionController.text.trim().isEmpty
                           ? null
                           : () => _previewParsedTreatments(_transcriptionController.text),
                       icon: const Icon(Icons.psychology_alt_outlined),
@@ -896,7 +922,7 @@ class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
                   if (_isListening)
                     const Padding(
                       padding: EdgeInsets.only(top: 6),
-                      child: Text('Grabando... pulsa "Pausar y aplicar" para convertir a tratamientos.'),
+                      child: Text('Grabando... pulsa "Pausar y previsualizar" para revisar y editar tratamientos.'),
                     ),
                   if (!_isListening && _transcriptionController.text.trim().isNotEmpty)
                     const Padding(
