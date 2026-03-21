@@ -1,0 +1,861 @@
+﻿import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
+
+import '../database/database_helper.dart';
+import '../models/editable_estimate_line.dart';
+import '../models/estimate.dart';
+import '../models/patient.dart';
+import '../models/treatment.dart';
+import '../services/pdf_service.dart';
+import '../services/speech_service.dart';
+import '../services/text_parser_service.dart';
+import '../widgets/odontogram_widget.dart';
+
+class CreateEstimateScreen extends StatefulWidget {
+  final int? editingEstimateId;
+  final int? initialPatientId;
+
+  const CreateEstimateScreen({
+    super.key,
+    this.editingEstimateId,
+    this.initialPatientId,
+  });
+
+  @override
+  State<CreateEstimateScreen> createState() => _CreateEstimateScreenState();
+}
+
+class _CreateEstimateScreenState extends State<CreateEstimateScreen> {
+  final _db = DatabaseHelper.instance;
+  final _pdfService = PdfService.instance;
+  final _speech = SpeechService.instance;
+  final _parser = TextParserService.instance;
+  static const _clinicLogoAssetCandidates = [
+    'assets/images/clinic_logo.png',
+    'assets/images/LOGO PERFIL WHATSAPP 3.png',
+  ];
+
+  final _newPatientController = TextEditingController();
+  final _manualQtyController = TextEditingController(text: '1');
+  final _transcriptionController = TextEditingController();
+
+  List<Patient> _patients = [];
+  List<Treatment> _treatments = [];
+  List<EditableEstimateLine> _lines = [];
+
+  int? _selectedPatientId;
+  Treatment? _selectedManualTreatment;
+
+  bool _isListening = false;
+  bool _showTranscriptionPanel = false;
+  bool _saving = false;
+  DateTime _selectedDate = DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitialData();
+  }
+
+  void _removeTreatmentFromOdontogram(Treatment treatment, String toothCode) {
+    final index = _lines.indexWhere(
+      (line) => line.treatment.id == treatment.id && line.toothCode == toothCode,
+    );
+    if (index == -1) return;
+
+    setState(() {
+      if (_lines[index].quantity > 1) {
+        _lines[index].quantity -= 1;
+      } else {
+        _lines.removeAt(index);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _newPatientController.dispose();
+    _manualQtyController.dispose();
+    _transcriptionController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadInitialData() async {
+    await _db.ensureDefaults();
+
+    final patients = await _db.getPatients();
+    final treatments = await _db.getTreatments();
+
+    setState(() {
+      _patients = patients;
+      _treatments = treatments;
+      _selectedPatientId = widget.initialPatientId ?? _selectedPatientId ?? (patients.isNotEmpty ? patients.first.id : null);
+      _selectedManualTreatment ??= treatments.isNotEmpty ? treatments.first : null;
+    });
+
+    if (widget.editingEstimateId != null) {
+      await _loadEstimateForEdit(widget.editingEstimateId!);
+    }
+  }
+
+  Future<void> _exportPdfForEstimate(int estimateId) async {
+    final summary = await _db.getEstimateSummary(estimateId);
+    if (summary == null) return;
+
+    final details = await _db.getEstimateDetails(estimateId);
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(const SnackBar(content: Text('Generando PDF...')));
+
+    final logoBytes = await _loadClinicLogoBytes();
+
+    final File file = await _pdfService.buildEstimatePdf(
+      patientName: summary.patientName,
+      date: summary.date,
+      details: details,
+      clinicLogoBytes: logoBytes,
+    );
+
+    if (!mounted) return;
+    messenger.hideCurrentSnackBar();
+
+    if (logoBytes == null) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Logo no encontrado. Exportando PDF sin logo.')),
+      );
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.share),
+              title: const Text('Compartir (WhatsApp, email, etc.)'),
+              onTap: () async {
+                Navigator.pop(context);
+                await _pdfService.sharePdf(file);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: const Text('PDF generado en almacenamiento temporal'),
+              subtitle: Text(file.path),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<Uint8List?> _loadClinicLogoBytes() async {
+    for (final assetPath in _clinicLogoAssetCandidates) {
+      try {
+        final data = await rootBundle.load(assetPath);
+        return data.buffer.asUint8List();
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  Future<void> _loadEstimateForEdit(int estimateId) async {
+    final summary = await _db.getEstimateSummary(estimateId);
+    final details = await _db.getEstimateDetails(estimateId);
+    if (summary == null) return;
+
+    final treatmentMap = {for (final t in _treatments) t.id!: t};
+
+    setState(() {
+      _selectedPatientId = summary.patientId;
+      _selectedDate = summary.date;
+      _lines = details
+          .where((d) => treatmentMap.containsKey(d.treatmentId))
+          .map(
+            (d) => EditableEstimateLine(
+              treatment: treatmentMap[d.treatmentId]!,
+              quantity: d.quantity,
+              unitPrice: d.unitPrice,
+              toothCode: d.toothCode,
+            ),
+          )
+          .toList();
+    });
+  }
+
+  Future<void> _createPatient() async {
+    final name = _newPatientController.text.trim();
+    if (name.isEmpty) return;
+
+    final id = await _db.insertPatient(Patient(name: name));
+    _newPatientController.clear();
+
+    final patients = await _db.getPatients();
+    setState(() {
+      _patients = patients;
+      _selectedPatientId = id;
+    });
+  }
+
+  Future<void> _startListening() async {
+    final ok = await _speech.init();
+    if (!ok) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _speech.lastInitError ?? _speech.unsupportedReason ?? 'No se pudo iniciar el reconocimiento de voz.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    await _speech.startListening(
+      onResult: (text, isFinal) {
+        _transcriptionController.text = text;
+        _transcriptionController.selection = TextSelection.collapsed(offset: text.length);
+        setState(() {});
+      },
+      onListeningStateChanged: (listening) {
+        if (!mounted) return;
+        setState(() => _isListening = listening);
+      },
+      onError: (message) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error de voz: $message')),
+        );
+      },
+    );
+  }
+
+  Future<void> _pauseListeningAndProcess() async {
+    if (!_isListening) return;
+    await _speech.stopListening();
+    setState(() => _isListening = false);
+
+    final text = _transcriptionController.text.trim();
+    if (text.isNotEmpty) {
+      await _previewParsedTreatments(text);
+    }
+  }
+
+  Future<void> _previewParsedTreatments(String text) async {
+    final parsed = _parser.parseTranscription(
+      transcribedText: text,
+      availableTreatments: _treatments,
+    );
+
+    if (parsed.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No se detectaron tratamientos en el texto.')),
+      );
+      return;
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.75,
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.fact_check_outlined),
+                title: const Text('Interpretación detectada'),
+                subtitle: Text('${parsed.length} líneas detectadas para aplicar'),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: ListView.separated(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  itemCount: parsed.length,
+                  separatorBuilder: (_, index) => const SizedBox(height: 8),
+                  itemBuilder: (_, index) {
+                    final item = parsed[index];
+                    final tooth = _extractToothCode(item.note);
+                    return Card(
+                      margin: EdgeInsets.zero,
+                      child: ListTile(
+                        leading: const Icon(Icons.medical_services_outlined),
+                        title: Text(item.treatment.name),
+                        subtitle: Text(tooth != null ? 'Pieza $tooth' : 'Sin pieza asignada'),
+                        trailing: Text('x${item.quantity}'),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('Cancelar'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          _commitParsedTreatments(parsed);
+                        },
+                        icon: const Icon(Icons.playlist_add_check_circle_outlined),
+                        label: const Text('Aplicar'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _commitParsedTreatments(List<ParsedTreatment> parsed) {
+    setState(() {
+      for (final item in parsed) {
+        final detectedTooth = _extractToothCode(item.note);
+        final index = _lines.indexWhere(
+          (line) => line.treatment.id == item.treatment.id && line.toothCode == detectedTooth,
+        );
+
+        if (index == -1) {
+          _lines.add(
+            EditableEstimateLine(
+              treatment: item.treatment,
+              quantity: item.quantity,
+              unitPrice: item.treatment.price,
+              note: item.note,
+              toothCode: detectedTooth,
+            ),
+          );
+        } else {
+          _lines[index].quantity += item.quantity;
+        }
+      }
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Se aplicaron ${parsed.length} líneas detectadas.')),
+    );
+  }
+
+  String? _extractToothCode(String? note) {
+    if (note == null) return null;
+    final match = RegExp(r'(\d{2})').firstMatch(note);
+    return match?.group(1);
+  }
+
+  void _addManualTreatment() {
+    if (_selectedManualTreatment == null) return;
+    final qty = int.tryParse(_manualQtyController.text.trim()) ?? 1;
+    if (qty <= 0) return;
+
+    setState(() {
+      _lines.add(
+        EditableEstimateLine(
+          treatment: _selectedManualTreatment!,
+          quantity: qty,
+          unitPrice: _selectedManualTreatment!.price,
+        ),
+      );
+    });
+  }
+
+  void _addTreatmentFromOdontogram(Treatment treatment, String toothCode) {
+    final index = _lines.indexWhere(
+      (line) => line.treatment.id == treatment.id && line.toothCode == toothCode,
+    );
+
+    setState(() {
+      if (index == -1) {
+        _lines.add(
+          EditableEstimateLine(
+            treatment: treatment,
+            quantity: 1,
+            unitPrice: treatment.price,
+            toothCode: toothCode,
+            note: 'Pieza $toothCode',
+          ),
+        );
+      } else {
+        _lines[index].quantity += 1;
+      }
+    });
+  }
+
+  Future<void> _saveEstimate({bool exportPdfAfterSave = false, bool popAfterSave = true}) async {
+    if (_selectedPatientId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Selecciona o crea un paciente antes de guardar.')),
+      );
+      return;
+    }
+
+    if (_lines.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Añade al menos un tratamiento.')),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+
+    try {
+      final details = _lines
+          .map(
+            (line) => EstimateDetail(
+              estimateId: widget.editingEstimateId ?? 0,
+              treatmentId: line.treatment.id!,
+              quantity: line.quantity,
+              unitPrice: line.unitPrice,
+              toothCode: line.toothCode,
+            ),
+          )
+          .toList();
+
+      int estimateId;
+      if (widget.editingEstimateId == null) {
+        estimateId = await _db.insertEstimate(
+          patientId: _selectedPatientId!,
+          date: _selectedDate,
+          details: details,
+        );
+      } else {
+        await _db.updateEstimate(
+          estimateId: widget.editingEstimateId!,
+          patientId: _selectedPatientId!,
+          date: _selectedDate,
+          details: details,
+        );
+        estimateId = widget.editingEstimateId!;
+      }
+
+      if (exportPdfAfterSave) {
+        await _exportPdfForEstimate(estimateId);
+      }
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            exportPdfAfterSave
+                ? 'Presupuesto guardado y PDF generado correctamente.'
+                : 'Presupuesto guardado correctamente.',
+          ),
+        ),
+      );
+      if (popAfterSave) {
+        Navigator.of(context).pop(true);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo guardar el presupuesto: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _pickDate() async {
+    final selected = await showDatePicker(
+      context: context,
+      initialDate: _selectedDate,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2100),
+    );
+    if (selected != null) {
+      setState(() {
+        _selectedDate = DateTime(
+          selected.year,
+          selected.month,
+          selected.day,
+          _selectedDate.hour,
+          _selectedDate.minute,
+        );
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final money = NumberFormat.currency(locale: 'es_ES', symbol: '€');
+    final total = _lines.fold<double>(0, (sum, item) => sum + item.lineTotal);
+    final suggested = _treatments.take(8).toList();
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.editingEstimateId == null ? 'Nuevo presupuesto' : 'Editar presupuesto'),
+      ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _saving ? null : _saveEstimate,
+                  icon: const Icon(Icons.save),
+                  label: Text(_saving ? 'Guardando...' : 'Guardar'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _saving ? null : () => _saveEstimate(exportPdfAfterSave: true, popAfterSave: false),
+                  icon: const Icon(Icons.picture_as_pdf),
+                  label: Text(_saving ? 'Guardando...' : 'Guardar + PDF'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _SectionCard(
+              title: 'Paciente y fecha',
+              child: Column(
+                children: [
+                  DropdownButtonFormField<int>(
+                    key: ValueKey(_selectedPatientId),
+                    initialValue: _selectedPatientId,
+                    items: _patients
+                        .map((patient) => DropdownMenuItem(value: patient.id, child: Text(patient.name)))
+                        .toList(),
+                    onChanged: (value) => setState(() => _selectedPatientId = value),
+                    decoration: const InputDecoration(
+                      labelText: 'Paciente',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _newPatientController,
+                          decoration: const InputDecoration(
+                            labelText: 'Nuevo paciente',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(onPressed: _createPatient, child: const Text('Crear')),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const Icon(Icons.calendar_month, size: 20),
+                      const SizedBox(width: 8),
+                      Text('Fecha: ${DateFormat('dd/MM/yyyy').format(_selectedDate)}'),
+                      const Spacer(),
+                      TextButton(onPressed: _pickDate, child: const Text('Cambiar')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            _SectionCard(
+              title: 'Dictado por voz',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (!_speech.isSupportedPlatform)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.errorContainer,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.info_outline),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _speech.unsupportedReason ??
+                                    'El reconocimiento de voz no está disponible en esta plataforma.',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _isListening ? null : _startListening,
+                          icon: const Icon(Icons.mic),
+                          label: const Text('Iniciar grabación'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _isListening ? _pauseListeningAndProcess : null,
+                          icon: const Icon(Icons.pause_circle_outline),
+                          label: const Text('Pausar y procesar'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () => setState(() => _showTranscriptionPanel = !_showTranscriptionPanel),
+                      icon: Icon(_showTranscriptionPanel ? Icons.visibility_off : Icons.visibility),
+                      label: Text(_showTranscriptionPanel ? 'Ocultar transcripción' : 'Mostrar transcripción'),
+                    ),
+                  ),
+                  if (_showTranscriptionPanel) ...[
+                    TextField(
+                      controller: _transcriptionController,
+                      minLines: 3,
+                      maxLines: 5,
+                      onChanged: (_) => setState(() {}),
+                      decoration: const InputDecoration(
+                        labelText: 'Texto transcrito (editable)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: _transcriptionController.text.trim().isEmpty
+                          ? null
+                          : () => _previewParsedTreatments(_transcriptionController.text),
+                      icon: const Icon(Icons.psychology_alt_outlined),
+                      label: const Text('Previsualizar interpretación'),
+                    ),
+                  ],
+                  if (_isListening)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text('Grabando... pulsa "Pausar y procesar" para convertir a tratamientos.'),
+                    ),
+                  if (!_isListening && _transcriptionController.text.trim().isNotEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 6),
+                      child: Text('Transcripción lista. Puedes editarla o procesarla de nuevo.'),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            _SectionCard(
+              title: 'Odontograma',
+              child: OdontogramWidget(
+                lines: _lines,
+                treatments: _treatments,
+                onAddTreatmentToTooth: _addTreatmentFromOdontogram,
+                onRemoveTreatmentFromTooth: _removeTreatmentFromOdontogram,
+              ),
+            ),
+            const SizedBox(height: 10),
+            _SectionCard(
+              title: 'Añadir tratamiento manual',
+              child: Column(
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: suggested
+                        .map(
+                          (item) => ActionChip(
+                            label: Text(item.name),
+                            onPressed: () {
+                              _selectedManualTreatment = item;
+                              _addManualTreatment();
+                            },
+                          ),
+                        )
+                        .toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<Treatment>(
+                          key: ValueKey(_selectedManualTreatment?.id),
+                          initialValue: _selectedManualTreatment,
+                          items: _treatments
+                              .map((item) => DropdownMenuItem(value: item, child: Text(item.name)))
+                              .toList(),
+                          onChanged: (value) => setState(() => _selectedManualTreatment = value),
+                          decoration: const InputDecoration(
+                            labelText: 'Tratamiento',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 86,
+                        child: TextField(
+                          controller: _manualQtyController,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Cant.',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(onPressed: _addManualTreatment, child: const Text('Añadir')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            _SectionCard(
+              title: 'Resumen del presupuesto',
+              child: _lines.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text('No hay tratamientos añadidos todavía.'),
+                    )
+                  : Column(
+                      children: _lines.asMap().entries.map((entry) {
+                        final index = entry.key;
+                        final line = entry.value;
+                        return Card(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          child: ListTile(
+                            onTap: () => _showEditLineDialog(index),
+                            title: Text(line.treatment.name),
+                            subtitle: Text(line.toothCode != null ? 'Pieza ${line.toothCode}' : 'Sin pieza asignada'),
+                            trailing: Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text('x${line.quantity} · ${money.format(line.unitPrice)}'),
+                                Text(money.format(line.lineTotal)),
+                              ],
+                            ),
+                            leading: IconButton(
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: () => setState(() => _lines.removeAt(index)),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Total final: ${money.format(total)}',
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showEditLineDialog(int index) async {
+    final line = _lines[index];
+    final qtyController = TextEditingController(text: line.quantity.toString());
+    final priceController = TextEditingController(text: line.unitPrice.toStringAsFixed(2));
+    final toothController = TextEditingController(text: line.toothCode ?? '');
+
+    await showDialog<void>(
+      context: context,
+      builder: (_) {
+        return AlertDialog(
+          title: Text('Editar ${line.treatment.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: qtyController,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(labelText: 'Cantidad'),
+              ),
+              TextField(
+                controller: priceController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'Precio unitario'),
+              ),
+              TextField(
+                controller: toothController,
+                decoration: const InputDecoration(labelText: 'Pieza dental (ej: 46)'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final quantity = int.tryParse(qtyController.text) ?? line.quantity;
+                final unitPrice = double.tryParse(priceController.text.replaceAll(',', '.')) ?? line.unitPrice;
+                final tooth = toothController.text.trim().isEmpty ? null : toothController.text.trim();
+
+                setState(() {
+                  line.quantity = quantity;
+                  line.unitPrice = unitPrice;
+                  line.toothCode = tooth;
+                });
+                Navigator.pop(context);
+              },
+              child: const Text('Guardar'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _SectionCard extends StatelessWidget {
+  final String title;
+  final Widget child;
+
+  const _SectionCard({required this.title, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      elevation: 0,
+      color: Theme.of(context).colorScheme.surfaceContainerLowest,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            child,
+          ],
+        ),
+      ),
+    );
+  }
+}
