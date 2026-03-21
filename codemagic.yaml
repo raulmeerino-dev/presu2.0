@@ -12,9 +12,20 @@ workflows:
       - name: Flutter pub get
         script: |
           flutter pub get
-      - name: Build iOS release IPA
+      - name: Build iOS release app (no codesign)
         script: |
-          flutter build ipa --release
+          flutter build ios --release --no-codesign
+      - name: Package unsigned IPA for AltStore
+        script: |
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          PAYLOAD_PATH="build/ios/ipa/Payload"
+          IPA_PATH="build/ios/ipa/Runner-unsigned.ipa"
+
+          mkdir -p "$PAYLOAD_PATH"
+          cp -R "$APP_PATH" "$PAYLOAD_PATH/Runner.app"
+
+          cd build/ios/ipa
+          zip -r "Runner-unsigned.ipa" Payload
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
