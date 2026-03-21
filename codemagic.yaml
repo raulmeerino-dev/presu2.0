@@ -6,15 +6,22 @@ workflows:
       flutter: stable
       xcode: latest
       cocoapods: default
+      groups:
+        - secret
       vars:
         BUNDLE_ID: com.example.odontopresupuestoVoice
+        AI_INTERPRETER_API_URL: https://api.groq.com/openai/v1/chat/completions
+        AI_INTERPRETER_MODEL: llama-3.1-8b-instant
     scripts:
       - name: Flutter pub get
         script: |
           flutter pub get
       - name: Build iOS release app (no codesign)
         script: |
-          flutter build ios --release --no-codesign
+          flutter build ios --release --no-codesign \
+            --dart-define=AI_INTERPRETER_API_URL="$AI_INTERPRETER_API_URL" \
+            --dart-define=AI_INTERPRETER_API_KEY="$AI_INTERPRETER_API_KEY" \
+            --dart-define=AI_INTERPRETER_MODEL="$AI_INTERPRETER_MODEL"
       - name: Package unsigned IPA for AltStore
         script: |
           APP_PATH="build/ios/iphoneos/Runner.app"

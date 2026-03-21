@@ -87,6 +87,10 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _currentIndex = 0;
+  static const _clinicLogoAssetCandidates = [
+    'assets/images/clinic_logo.png',
+    'assets/images/LOGO PERFIL WHATSAPP 3.png',
+  ];
 
   void _openNewEstimate() async {
     await Navigator.of(context).push(
@@ -109,13 +113,41 @@ class _MainShellState extends State<MainShell> {
 
     return Scaffold(
       body: screens[_currentIndex],
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _openNewEstimate,
-        icon: const Icon(Icons.add),
-        label: const Text('Nuevo presupuesto'),
-      ),
+      floatingActionButton: _currentIndex == 2
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _openNewEstimate,
+              icon: const Icon(Icons.add),
+              label: const Text('Nuevo presupuesto'),
+            ),
       appBar: AppBar(
-        title: Text('Dr. ${widget.doctorName} · ${widget.selectedPatientName}'),
+        title: Row(
+          children: [
+            CircleAvatar(
+              radius: 15,
+              backgroundColor: Colors.white,
+              child: ClipOval(
+                child: Image.asset(
+                  _clinicLogoAssetCandidates.first,
+                  width: 26,
+                  height: 26,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, error, stackTrace) => Image.asset(
+                    _clinicLogoAssetCandidates.last,
+                    width: 26,
+                    height: 26,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, fallbackError, fallbackStackTrace) => const Icon(Icons.local_hospital, size: 18),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text('Dr. ${widget.doctorName} · ${widget.selectedPatientName}'),
+            ),
+          ],
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _currentIndex,

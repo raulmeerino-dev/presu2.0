@@ -226,6 +226,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
       body: Column(
         children: [
           Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    const CircleAvatar(
+                      child: Icon(Icons.medical_services_outlined),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Gestiona tus tratamientos', style: TextStyle(fontWeight: FontWeight.w700)),
+                          SizedBox(height: 2),
+                          Text('Añade, edita o elimina precios, iconos y colores.'),
+                        ],
+                      ),
+                    ),
+                    FilledButton.icon(
+                      onPressed: () => _openTreatmentDialog(),
+                      icon: const Icon(Icons.add),
+                      label: const Text('Nuevo'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.all(12),
             child: TextField(
               controller: _searchController,
@@ -248,27 +279,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     separatorBuilder: (_, index) => const Divider(height: 1),
                     itemBuilder: (_, index) {
                       final item = _items[index];
-                      return ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: _parseHex(item.colorHex) ?? Theme.of(context).colorScheme.primary,
-                          child: Icon(_iconData(item.iconKey), color: Colors.white, size: 18),
-                        ),
-                        title: Text(item.name),
-                        subtitle: Text(
-                          '€${item.price.toStringAsFixed(2)} · color: ${item.colorHex ?? '-'} · icono: ${item.iconKey ?? '-'}',
-                        ),
-                        trailing: Wrap(
-                          spacing: 4,
-                          children: [
-                            IconButton(
-                              onPressed: () => _openTreatmentDialog(treatment: item),
-                              icon: const Icon(Icons.edit_outlined),
-                            ),
-                            IconButton(
-                              onPressed: () => _deleteTreatment(item),
-                              icon: const Icon(Icons.delete_outline),
-                            ),
-                          ],
+                      return Card(
+                        margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: _parseHex(item.colorHex) ?? Theme.of(context).colorScheme.primary,
+                            child: Icon(_iconData(item.iconKey), color: Colors.white, size: 18),
+                          ),
+                          title: Text(item.name),
+                          subtitle: Text(
+                            '€${item.price.toStringAsFixed(2)} · color: ${item.colorHex ?? '-'} · icono: ${item.iconKey ?? '-'}',
+                          ),
+                          trailing: Wrap(
+                            spacing: 4,
+                            children: [
+                              IconButton(
+                                onPressed: () => _openTreatmentDialog(treatment: item),
+                                icon: const Icon(Icons.edit_outlined),
+                              ),
+                              IconButton(
+                                onPressed: () => _deleteTreatment(item),
+                                icon: const Icon(Icons.delete_outline),
+                              ),
+                            ],
+                          ),
                         ),
                       );
                     },

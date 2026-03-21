@@ -1,10 +1,19 @@
-﻿import '../models/estimate.dart';
+﻿import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/estimate.dart';
 import '../models/treatment.dart';
 
 class TextParserService {
   TextParserService._();
 
   static final TextParserService instance = TextParserService._();
+  static const String _aiApiUrl = String.fromEnvironment('AI_INTERPRETER_API_URL');
+  static const String _aiApiKey = String.fromEnvironment('AI_INTERPRETER_API_KEY');
+  static const String _aiModel = String.fromEnvironment('AI_INTERPRETER_MODEL', defaultValue: 'gpt-4o-mini');
+  String? _lastAiError;
+  ParseSource _lastParseSource = ParseSource.localOnly;
 
   static const Set<String> _validFdiToothCodes = {
     '11', '12', '13', '14', '15', '16', '17', '18',
@@ -74,6 +83,63 @@ class TextParserService {
     'protesis': ['protesis', 'prótesis', 'dentadura'],
   };
 
+  bool get isAiEnhancerEnabled => _aiApiUrl.trim().isNotEmpty && _aiApiKey.trim().isNotEmpty;
+  String? get lastAiError => _lastAiError;
+  ParseSource get lastParseSource => _lastParseSource;
+
+  String get aiAvailabilityMessage {
+    if (_aiApiUrl.trim().isEmpty) {
+      return 'IA desactivada: falta AI_INTERPRETER_API_URL';
+    }
+    if (_aiApiKey.trim().isEmpty) {
+      return 'IA desactivada: falta AI_INTERPRETER_API_KEY';
+    }
+    return 'IA configurada correctamente';
+  }
+
+  Future<List<ParsedTreatment>> parseTranscriptionSmart({
+    required String transcribedText,
+    required List<Treatment> availableTreatments,
+  }) async {
+    _lastAiError = null;
+
+    final local = parseTranscription(
+      transcribedText: transcribedText,
+      availableTreatments: availableTreatments,
+    );
+
+    if (!isAiEnhancerEnabled) {
+      _lastParseSource = ParseSource.localOnly;
+      _lastAiError = aiAvailabilityMessage;
+      return local;
+    }
+
+    try {
+      final ai = await _parseWithAi(
+        transcribedText: transcribedText,
+        availableTreatments: availableTreatments,
+      );
+
+      if (ai.isEmpty) {
+        _lastParseSource = ParseSource.localFallback;
+        _lastAiError ??= 'La IA no devolvió resultados útiles.';
+        return local;
+      }
+      if (local.isEmpty) {
+        _lastParseSource = ParseSource.aiOnly;
+        return ai;
+      }
+
+      final merged = _mergePreferAi(local: local, ai: ai);
+      _lastParseSource = merged.length == ai.length ? ParseSource.aiOnly : ParseSource.hybrid;
+      return merged;
+    } catch (e) {
+      _lastParseSource = ParseSource.localFallback;
+      _lastAiError = e.toString();
+      return local;
+    }
+  }
+
   List<ParsedTreatment> parseTranscription({
     required String transcribedText,
     required List<Treatment> availableTreatments,
@@ -133,6 +199,181 @@ class TextParserService {
     }
 
     return _mergeByTreatment(matches);
+  }
+
+  Future<List<ParsedTreatment>> _parseWithAi({
+    required String transcribedText,
+    required List<Treatment> availableTreatments,
+  }) async {
+    final endpoint = _aiApiUrl.trim();
+    if (endpoint.isEmpty) return [];
+
+    final treatmentNames = availableTreatments.map((t) => t.name).toList();
+
+    final payload = {
+      'model': _aiModel,
+      'temperature': 0,
+      'messages': [
+        {
+          'role': 'system',
+          'content':
+              'Eres un asistente odontologico. Extrae tratamientos y piezas FDI de 2 digitos. Devuelve solo JSON valido con forma {"items":[{"treatment":"...","quantity":1,"teeth":["11","12"]}]}. Si no hay datos, items vacio.',
+        },
+        {
+          'role': 'user',
+          'content':
+              'Texto: "$transcribedText". Tratamientos permitidos: ${treatmentNames.join(', ')}. Usa solo tratamientos permitidos o sinonimos claros.',
+        },
+      ],
+    };
+
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+    };
+    if (_aiApiKey.trim().isNotEmpty) {
+      headers['Authorization'] = 'Bearer ${_aiApiKey.trim()}';
+    }
+
+    final response = await http
+        .post(
+          Uri.parse(endpoint),
+          headers: headers,
+          body: jsonEncode(payload),
+        )
+        .timeout(const Duration(seconds: 8));
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _lastAiError = 'Error IA HTTP ${response.statusCode}';
+      return [];
+    }
+
+    final decoded = jsonDecode(response.body);
+    final items = _extractAiItems(decoded);
+    if (items.isEmpty) {
+      _lastAiError = 'Respuesta IA sin items válidos';
+      return [];
+    }
+
+    final parsed = <ParsedTreatment>[];
+    for (final raw in items) {
+      final treatmentRaw = (raw['treatment'] ?? raw['name'] ?? '').toString();
+      final treatment = _resolveTreatmentByName(treatmentRaw, availableTreatments);
+      if (treatment == null) continue;
+
+      final quantityRaw = raw['quantity'];
+      final quantity = quantityRaw is num ? quantityRaw.toInt() : int.tryParse(quantityRaw?.toString() ?? '') ?? 1;
+
+      final teeth = _extractTeethFromAiItem(raw);
+      if (teeth.isEmpty) {
+        parsed.add(
+          ParsedTreatment(
+            treatment: treatment,
+            quantity: quantity <= 0 ? 1 : quantity,
+          ),
+        );
+        continue;
+      }
+
+      for (final tooth in teeth) {
+        parsed.add(
+          ParsedTreatment(
+            treatment: treatment,
+            quantity: quantity <= 0 ? 1 : quantity,
+            note: 'Pieza $tooth',
+          ),
+        );
+      }
+    }
+
+    return _mergeByTreatment(parsed);
+  }
+
+  List<ParsedTreatment> _mergePreferAi({
+    required List<ParsedTreatment> local,
+    required List<ParsedTreatment> ai,
+  }) {
+    final aiMap = <String, ParsedTreatment>{
+      for (final item in ai) _treatmentKey(item): item,
+    };
+
+    final merged = <ParsedTreatment>[...aiMap.values];
+    for (final item in local) {
+      final key = _treatmentKey(item);
+      if (!aiMap.containsKey(key)) {
+        merged.add(item);
+      }
+    }
+
+    return _mergeByTreatment(merged);
+  }
+
+  String _treatmentKey(ParsedTreatment item) {
+    return '${item.treatment.id ?? -1}|${item.note ?? ''}';
+  }
+
+  List<Map<String, dynamic>> _extractAiItems(dynamic decodedBody) {
+    dynamic root = decodedBody;
+
+    if (root is Map<String, dynamic> && root['choices'] is List && (root['choices'] as List).isNotEmpty) {
+      final firstChoice = (root['choices'] as List).first;
+      if (firstChoice is Map<String, dynamic>) {
+        final content = firstChoice['message'] is Map<String, dynamic>
+            ? firstChoice['message']['content']
+            : firstChoice['text'];
+        if (content is String && content.trim().isNotEmpty) {
+          try {
+            root = jsonDecode(content);
+          } catch (_) {
+            return [];
+          }
+        }
+      }
+    }
+
+    if (root is! Map<String, dynamic>) return [];
+    final items = root['items'];
+    if (items is! List) return [];
+
+    return items.whereType<Map>().map((item) => item.map((key, value) => MapEntry('$key', value))).toList();
+  }
+
+  List<String> _extractTeethFromAiItem(Map<String, dynamic> item) {
+    final teeth = <String>[];
+
+    final dynamic teethRaw = item['teeth'];
+    if (teethRaw is List) {
+      for (final entry in teethRaw) {
+        final code = entry.toString().replaceAll(RegExp(r'[^0-9]'), '');
+        if (_validFdiToothCodes.contains(code)) {
+          teeth.add(code);
+        }
+      }
+    }
+
+    final dynamic singleRaw = item['tooth'];
+    if (singleRaw != null) {
+      final code = singleRaw.toString().replaceAll(RegExp(r'[^0-9]'), '');
+      if (_validFdiToothCodes.contains(code)) {
+        teeth.add(code);
+      }
+    }
+
+    return teeth.toSet().toList();
+  }
+
+  Treatment? _resolveTreatmentByName(String rawName, List<Treatment> availableTreatments) {
+    final target = _normalize(rawName);
+    if (target.isEmpty) return null;
+
+    for (final treatment in availableTreatments) {
+      final canonical = _normalize(treatment.name);
+      final aliases = _buildAliases(canonical);
+      if (aliases.any((alias) => target == alias || target.contains(alias) || alias.contains(target))) {
+        return treatment;
+      }
+    }
+
+    return null;
   }
 
   List<String> _splitSegments(String text) {
@@ -338,6 +579,13 @@ class _TreatmentMention {
     required this.start,
     required this.end,
   });
+}
+
+enum ParseSource {
+  localOnly,
+  localFallback,
+  aiOnly,
+  hybrid,
 }
 
 class _ToothMention {
